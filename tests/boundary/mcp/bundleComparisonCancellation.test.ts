@@ -1,7 +1,9 @@
+import { unknownTarget } from "../../../src/domain/targetIdentity.js";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import { open, writeFile, type FileHandle } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { phaseArrival } from "../../support/lifecycleHarness.js";
 
 import { AnalysisCancelledError } from "../../../src/domain/analysisErrorCore.js";
 import { createEvidence } from "../../../src/domain/evidence.js";
@@ -10,21 +12,23 @@ import {
   serializeEvidenceBundle,
 } from "../../../src/domain/evidenceBundle.js";
 import { createServer } from "../../../src/server/createServer.js";
-import { ToolResultDelivery } from "../../../src/server/toolResult.js";
+import { ToolResultDelivery } from "../../../src/server/ToolResultDelivery.js";
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { holdFirstFileRead } from "../../support/holdFirstFileRead.js";
+import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 
 it("leaves the session unchanged after bundle comparison cancellation and permits a retry", async () => {
   const root = await createTestTempDirectory("rea-mcp-compare-cancel-");
   const leftPath = join(root, "left.json");
   const rightPath = join(root, "right.json");
   const provider = { id: "fixture", name: "Fixture", version: "1" };
-  const left = createEvidence(undefined, provider, {
+  const left = createEvidence(unknownTarget("not-observed"), provider, {
     operation: "observation",
     parameters: { side: "left" },
     result: { side: "left" },
   });
-  const right = createEvidence(undefined, provider, {
+  const right = createEvidence(unknownTarget("not-observed"), provider, {
     operation: "observation",
     parameters: { side: "right" },
     result: { side: "right" },
@@ -44,7 +48,7 @@ it("leaves the session unchanged after bundle comparison cancellation and permit
   const session = createTestBinarySession(() => {
     throw new Error("Bundle comparison must not start a binary provider");
   });
-  const existing = createEvidence(undefined, provider, {
+  const existing = createEvidence(unknownTarget("not-observed"), provider, {
     operation: "existing_observation",
     parameters: {},
     result: { retained: true },
@@ -53,13 +57,18 @@ it("leaves the session unchanged after bundle comparison cancellation and permit
   if (!recorded.ok) throw recorded.error;
   const before = session.exportEvidenceBundle();
   const server = createServer({ kind: "session", session });
-  const client = new Client({
-    name: "bundle-comparison-cancellation",
-    version: "1",
-  });
+  const client = new Client(
+    {
+      name: "bundle-comparison-cancellation",
+      version: "1",
+    },
+    { jsonSchemaValidator: createMcpSchemaValidation() },
+  );
   const controller = new AbortController();
+  let releaseRead: (() => void) | undefined;
   onTestFinished(async () => {
     controller.abort();
+    releaseRead?.();
     vi.restoreAllMocks();
     await client.close();
     await server.close();
@@ -70,19 +79,16 @@ it("leaves the session unchanged after bundle comparison cancellation and permit
   await server.connect(serverTransport);
   await client.connect(clientTransport);
 
-  const reader = await holdFirstRead(leftPath);
-  onTestFinished(reader.release);
+  const reader = await holdFirstFileRead(leftPath);
+  releaseRead = reader.release;
 
-  let resolveDispatched: (() => void) | undefined;
-  const dispatched = new Promise<void>((resolve) => {
-    resolveDispatched = resolve;
-  });
+  const dispatch = phaseArrival();
   const send = clientTransport.send.bind(clientTransport);
   vi.spyOn(clientTransport, "send").mockImplementation(
     async (message, ...args) => {
       await send(message, ...args);
       if ("method" in message && message.method === "tools/call")
-        resolveDispatched?.();
+        dispatch.arrive();
     },
   );
   let resolveCompleted: (() => void) | undefined;
@@ -121,8 +127,8 @@ it("leaves the session unchanged after bundle comparison cancellation and permit
       () => "completed",
       (error: unknown) => error,
     );
-  await dispatched;
-  await reader.firstRead;
+  await dispatch.reached(cancellation, "compare_bundles dispatch");
+  await reader.reached(cancellation, "first file read");
   await client.ping();
   controller.abort(new Error("SDK bundle comparison cancellation"));
   reader.release();
@@ -162,56 +168,3 @@ it("leaves the session unchanged after bundle comparison cancellation and permit
     ]),
   );
 });
-
-const holdFirstRead = async (path: string) => {
-  // Hold the first streamed read after it reaches the operating system.
-  const probe = await open(path, "r");
-  const identity = await probe.stat();
-  const fileHandlePrototype = Object.getPrototypeOf(probe) as {
-    read(
-      buffer: Buffer,
-      offset: number,
-      length: number,
-      position: number | null,
-    ): Promise<{ readonly bytesRead: number; readonly buffer: Buffer }>;
-  };
-  await probe.close();
-  let totalReadBytes = 0;
-  let readCount = 0;
-  let resolveFirstRead: (() => void) | undefined;
-  const firstRead = new Promise<void>((resolve) => {
-    resolveFirstRead = resolve;
-  });
-  let releaseRead: (() => void) | undefined;
-  const readGate = new Promise<void>((resolve) => {
-    releaseRead = resolve;
-  });
-  const read = fileHandlePrototype.read;
-  vi.spyOn(fileHandlePrototype, "read").mockImplementation(async function (
-    this: FileHandle,
-    ...args: [Buffer, number, number, number | null]
-  ) {
-    const current = await this.stat();
-    const isTarget =
-      current.dev === identity.dev && current.ino === identity.ino;
-    const result = await read.call(this, ...args);
-    if (!isTarget) return result;
-    totalReadBytes += result.bytesRead;
-    readCount += 1;
-    if (readCount === 1) {
-      resolveFirstRead?.();
-      await readGate;
-    }
-    return result;
-  });
-  return {
-    firstRead,
-    release: () => releaseRead?.(),
-    get readCount() {
-      return readCount;
-    },
-    get totalReadBytes() {
-      return totalReadBytes;
-    },
-  };
-};

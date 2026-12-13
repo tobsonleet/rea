@@ -3,8 +3,12 @@ import {
   createAnalysisExecution,
   type AnalysisOperation,
   type AnalysisOperationPort,
-} from "./AnalysisProvider.js";
-import { AnalysisInputError } from "../domain/analysisErrorCore.js";
+} from "../ports/AnalysisProvider.js";
+import {
+  AnalysisCancelledError,
+  AnalysisInputError,
+  AnalysisProtocolError,
+} from "../domain/analysisErrorCore.js";
 import type { JsonValue } from "../domain/jsonValue.js";
 import { err, ok } from "../domain/result.js";
 import { EnhancedTools } from "./EnhancedTools.js";
@@ -59,7 +63,10 @@ describe("selector origin of composed workflows", () => {
   it("marks every call-graph expansion as provider-derived and the root selector as caller-supplied", async () => {
     const { calls, tools } = recordingPort();
 
-    const result = await tools.execute("get_call_graph", { address: "main" });
+    const result = await tools.executeValidated({
+      name: "get_call_graph",
+      input: { address: "main", direction: "forward" },
+    });
 
     expect(result.ok, "the graph is built").toBe(true);
     expect(
@@ -88,9 +95,9 @@ describe("selector origin of composed workflows", () => {
   it("marks trace expansions as provider-derived and the start and goal as caller-supplied", async () => {
     const { calls, tools } = recordingPort();
 
-    const result = await tools.execute("trace_call_path", {
-      start: "main",
-      goal: "0x2000",
+    const result = await tools.executeValidated({
+      name: "trace_call_path",
+      input: { start: "main", goal: "0x2000", direction: "forward" },
     });
 
     expect(result.ok, "the trace completes").toBe(true);
@@ -107,8 +114,9 @@ describe("selector origin of composed workflows", () => {
   it("marks the canonical retry of batch_decompile as derived and keeps the unresolved fallback caller-supplied", async () => {
     const { calls, tools } = recordingPort();
 
-    const result = await tools.execute("batch_decompile", {
-      addresses: ["main", "nosuch"],
+    const result = await tools.executeValidated({
+      name: "batch_decompile",
+      input: { addresses: ["main", "nosuch"] },
     });
 
     expect(result.ok, "per-item failures do not fail the batch").toBe(true);
@@ -126,9 +134,18 @@ describe("selector origin of composed workflows", () => {
   it("never copies the origin into the parameters sent to the provider", async () => {
     const { sentParameters, tools } = recordingPort();
 
-    await tools.execute("get_call_graph", { address: "main" });
-    await tools.execute("trace_call_path", { start: "main" });
-    await tools.execute("batch_decompile", { addresses: ["main"] });
+    await tools.executeValidated({
+      name: "get_call_graph",
+      input: { address: "main", direction: "forward" },
+    });
+    await tools.executeValidated({
+      name: "trace_call_path",
+      input: { start: "main", direction: "forward" },
+    });
+    await tools.executeValidated({
+      name: "batch_decompile",
+      input: { addresses: ["main"] },
+    });
 
     expect(
       sentParameters.length,
@@ -140,3 +157,166 @@ describe("selector origin of composed workflows", () => {
     ).toBe(false);
   });
 });
+
+describe("trace path completion and cancellation", () => {
+  it("keeps an unreachable goal unknown when provider coverage is unresolved", async () => {
+    const tools = new EnhancedTools({
+      execute: async (operation, parameters) => {
+        if (operation === "procedure_address")
+          return ok(createAnalysisExecution(parameters.procedure, provider));
+        if (operation === "procedure_callees")
+          return ok(
+            createAnalysisExecution([], provider, {
+              relationshipCoverage: {
+                status: "unknown",
+                reason: "the provider cannot confirm graph coverage",
+                limited_directions: ["callees"],
+              },
+            }),
+          );
+        throw new Error(`Unexpected operation: ${operation}`);
+      },
+    });
+
+    const result = await tools.executeValidated({
+      name: "trace_call_path",
+      input: { start: "0x1000", goal: "0x2000", direction: "forward" },
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      value: { goal_status: "unknown", truncated: true },
+    });
+  });
+
+  it.each([
+    { abortSignal: false, errorKind: "cancelled" },
+    { abortSignal: true, errorKind: "cancelled" },
+    { abortSignal: true, errorKind: "protocol" },
+  ])(
+    "preserves provider $errorKind failure and cleanup with request abort: $abortSignal",
+    async ({ abortSignal, errorKind }) => {
+      const cleanup = {
+        reason: "provider cleanup is still pending",
+        resources: ["provider session"],
+      };
+      const providerFailure =
+        errorKind === "cancelled"
+          ? new AnalysisCancelledError("procedure_callees", { cleanup })
+          : new AnalysisProtocolError("provider relationship read failed", {
+              cleanup,
+            });
+      const controller = new AbortController();
+      const tools = new EnhancedTools({
+        execute: async (operation, parameters) => {
+          if (operation === "procedure_address")
+            return ok(createAnalysisExecution(parameters.procedure, provider));
+          if (operation === "procedure_callees") {
+            if (abortSignal) controller.abort();
+            return err(providerFailure);
+          }
+          throw new Error(`Unexpected operation: ${operation}`);
+        },
+      });
+
+      const result = await tools.executeValidated(
+        {
+          name: "trace_call_path",
+          input: { start: "0x1000", goal: "0x2000", direction: "forward" },
+        },
+        abortSignal ? controller.signal : undefined,
+      );
+
+      expect(result).toMatchObject({
+        ok: false,
+        error: {
+          _tag:
+            errorKind === "cancelled"
+              ? "AnalysisCancelledError"
+              : "AnalysisProtocolError",
+          cleanup,
+        },
+      });
+      if (result.ok) throw new Error("expected provider failure");
+      expect(result.error).toBe(providerFailure);
+    },
+  );
+
+  it("stops after cancellation races with a successful relationship response", async () => {
+    const controller = new AbortController();
+    const calls: string[] = [];
+    const tools = new EnhancedTools({
+      execute: async (operation, parameters) => {
+        calls.push(operation);
+        if (operation === "procedure_address")
+          return ok(createAnalysisExecution(parameters.procedure, provider));
+        if (operation === "procedure_callees") {
+          controller.abort();
+          return ok(createAnalysisExecution(["0x2000"], provider));
+        }
+        throw new Error(`Unexpected operation: ${operation}`);
+      },
+    });
+
+    const result = await tools.executeValidated(
+      {
+        name: "trace_call_path",
+        input: { start: "0x1000", goal: "0x3000", direction: "forward" },
+      },
+      controller.signal,
+    );
+
+    expect(calls).toEqual([
+      "procedure_address",
+      "procedure_address",
+      "procedure_callees",
+    ]);
+    expect(result).toMatchObject({
+      ok: false,
+      error: { _tag: "AnalysisCancelledError" },
+    });
+  });
+});
+
+it.each([null, "", "0x1000"] as const)(
+  "validates the observed call-graph root and retains its limitations (%s)",
+  async (address) => {
+    const calls: string[] = [];
+    const tools = new EnhancedTools({
+      execute: async (operation) => {
+        calls.push(operation);
+        return ok(
+          createAnalysisExecution(
+            operation === "procedure_address" ? address : [],
+            provider,
+            {
+              limitations:
+                operation === "procedure_address"
+                  ? ["Root identity caveat"]
+                  : [],
+            },
+          ),
+        );
+      },
+    });
+    const result = await tools.executeValidated({
+      name: "get_call_graph",
+      input: { address: "main", direction: "forward" },
+    });
+    if (address === "0x1000") {
+      expect(result).toMatchObject({
+        ok: true,
+        value: {
+          limitations: expect.arrayContaining(["Root identity caveat"]),
+        },
+      });
+      expect(calls).toEqual(["procedure_address", "procedure_callees"]);
+    } else {
+      expect(result).toMatchObject({
+        ok: false,
+        error: { _tag: "AnalysisOutputError", operation: "procedure_address" },
+      });
+      expect(calls).toEqual(["procedure_address"]);
+    }
+  },
+);

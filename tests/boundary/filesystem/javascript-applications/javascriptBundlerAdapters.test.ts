@@ -42,8 +42,8 @@ describe("Webpack and Rspack runtime adapters", () => {
     expect(webpackEntry?.observations[0]?.properties).toMatchObject({
       bundler: "webpack",
       runtime_require_name: "__webpack_require__",
-      runtime_module_cache_status: "observed",
-      entry_module_keys: ["10"],
+      runtime_module_cache_status: "not-observed",
+      entry_module_keys: ["10", "missing"],
       async_chunk_keys: ["lazy", "missing"],
       unknown_async_chunk_keys: 1,
     });
@@ -55,6 +55,7 @@ describe("Webpack and Rspack runtime adapters", () => {
     expect(rspackEntry?.observations[0]?.properties).toMatchObject({
       bundler: "rspack",
       runtime_require_name: "r",
+      runtime_module_cache_status: "not-observed",
       entry_module_keys: ["src/entry.ts"],
       async_chunk_keys: ["model"],
     });
@@ -105,16 +106,27 @@ describe("Webpack and Rspack runtime adapters", () => {
       }),
     });
 
-    expect(
-      graph.nodes.find((node) =>
-        node.observations.some(
-          ({ properties }) =>
-            properties.semantic_role === "bundler-chunk-reference" &&
-            properties.chunk_key === "missing" &&
-            properties.resolution_status === "not-found",
-        ),
-      ),
-    ).toBeDefined();
+    for (const [kind, relation] of [
+      ["module", "loads"],
+      ["chunk", "imports"],
+    ] as const) {
+      const missing = graph.nodes.find(
+        (node) =>
+          node.kind === `javascript-${kind}` &&
+          node.observations.some(
+            ({ properties }) =>
+              properties.semantic_role === `bundler-${kind}-reference` &&
+              properties[`${kind}_key`] === "missing" &&
+              properties.resolution_status === "not-found",
+          ),
+      );
+      expect(
+        findGraphEdge(graph, webpackEntry, missing, relation),
+      ).toMatchObject({
+        evidence: { confidence: "low" },
+        properties: { resolution_status: "not-found" },
+      });
+    }
     expect(
       graph.edges.some(
         ({ relation, properties }) =>
@@ -124,7 +136,9 @@ describe("Webpack and Rspack runtime adapters", () => {
       ),
     ).toBe(false);
   });
+});
 
+describe("esbuild and Vite runtime adapters", () => {
   it("recovers esbuild wrapper modules and Vite preload dependencies", async () => {
     const root = await esmRuntimeFixture();
     const { graph } = await reconstructJavaScriptFixture(root);
@@ -141,14 +155,31 @@ describe("Webpack and Rspack runtime adapters", () => {
       runtime: "esbuild-esm",
       module_key: "src/core.js",
     });
+    const dependencies = graph.edges.filter(
+      ({ relation, properties }) =>
+        relation === "imports" &&
+        properties.kind === "dynamic-import" &&
+        ["./feature.js", "./main.css"].includes(String(properties.specifier)),
+    );
     expect(
-      graph.edges.filter(
-        ({ relation, properties }) =>
-          relation === "imports" &&
-          properties.kind === "dynamic-import" &&
-          ["./feature.js", "./main.css"].includes(String(properties.specifier)),
-      ),
-    ).toHaveLength(2);
+      dependencies.map(({ properties }) => properties.specifier).sort(),
+    ).toEqual(["./feature.js", "./main.css"]);
+    expect(
+      dependencies.find(
+        ({ properties }) => properties.specifier === "./feature.js",
+      )?.properties,
+    ).toMatchObject({
+      resolution_status: "resolved",
+      resolved_path: "feature.js",
+    });
+    expect(
+      dependencies.find(
+        ({ properties }) => properties.specifier === "./main.css",
+      )?.properties,
+    ).toMatchObject({
+      resolution_status: "unavailable",
+      candidate_path: "main.css",
+    });
   });
 });
 
@@ -156,7 +187,8 @@ const bundlerFixture = async (): Promise<string> => {
   const root = await createTestTempDirectory("rea-bundler-adapters-");
   await writeFixtureFiles(root, {
     "renderer/chunks/runtime.js": `
-      var __webpack_module_cache__ = {};
+      // A cache-like name here is not evidence about either registration.
+      const documentation = "__webpack_module_cache__";
       (globalThis["webpackChunkcustomPortal"] = globalThis["webpackChunkcustomPortal"] || []).push([
         ["main"],
         {
@@ -174,12 +206,17 @@ const bundlerFixture = async (): Promise<string> => {
         },
         (__webpack_require__) => {
           __webpack_require__.O(0, ["main"], () => __webpack_require__(10));
+          __webpack_require__("missing");
         }
       ]);
       (globalThis["webpackChunkcustomPortal"] = globalThis["webpackChunkcustomPortal"] || []).push([
         ["lazy"],
         {
-          20: (module) => { module.exports = "lazy"; }
+          20: (module) => {
+            // A marker in a different registration must not be inherited.
+            const documentation = "installedModules";
+            module.exports = "lazy";
+          }
         }
       ]);
       (self.rspackChunkcustomPortal = self.rspackChunkcustomPortal || []).push([

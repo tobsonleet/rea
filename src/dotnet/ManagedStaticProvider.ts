@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import {
   createAnalysisExecution,
   type AnalysisClient,
@@ -8,9 +6,14 @@ import {
   type CapabilityDescriptor,
   type ExecutionOptions,
   type ProviderIdentity,
-} from "../application/AnalysisProvider.js";
+} from "../ports/AnalysisProvider.js";
+import { invariantViolation } from "../domain/internalInvariant.js";
+import {
+  ArtifactReaderFailure,
+  ArtifactResourceScope,
+} from "../resources/index.js";
 import { managedStaticCapabilities } from "./ManagedStaticProviderMetadata.js";
-import { MANAGED_STATIC_PROVIDER } from "../application/InvestigationProviders.js";
+import { MANAGED_STATIC_PROVIDER } from "../domain/investigationProviders.js";
 import {
   MANAGED_TOOL_CONTRACTS,
   managedMembersInputSchema,
@@ -20,12 +23,12 @@ import {
 import { AnalysisError } from "../domain/analysisErrorBase.js";
 import type { BinaryTarget } from "../domain/binaryTargetTypes.js";
 import {
-  AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
-  AnalysisResourceConstraintError,
+  cancelledBy,
+  unsupportedTarget,
 } from "../domain/analysisErrorCore.js";
-import { EvidenceIntegrityError } from "../domain/evidenceErrors.js";
 import { ProviderAdapterError } from "../domain/providerAdapterError.js";
+import { ProviderCleanupError } from "../domain/providerCleanupError.js";
 import type { EvidenceLocation } from "../domain/evidence.js";
 import type { JsonValue } from "../domain/jsonValue.js";
 import type {
@@ -37,23 +40,17 @@ import { err, ok, type Result } from "../domain/result.js";
 import { inspectManagedArtifactBytes } from "./ManagedArtifactInspector.js";
 import { inspectManagedMembersBytes } from "./ManagedMemberInspector.js";
 import { inspectManagedNativeBoundariesBytes } from "./ManagedNativeBoundaryInspector.js";
-
-import { openRegularFile } from "../filesystem/RegularFile.js";
-import { readBoundedFileBytes } from "../process/BoundedFileBytes.js";
-
-// This provider eagerly retains the full PE snapshot. Keep its input resource
-// policy separate from decoded metadata/output capacity; it is not a PE format limit.
-const MAX_MANAGED_SNAPSHOT_BYTES = 128 * 1024 * 1024;
-
-const snapshotCapacityError = (
-  operation: string,
-): AnalysisResourceConstraintError =>
-  new AnalysisResourceConstraintError(
-    operation,
-    "memory",
-    "Managed static inspection requires an eagerly retained PE snapshot within its input byte budget.",
-    { max_snapshot_bytes: MAX_MANAGED_SNAPSHOT_BYTES },
-  );
+import { RegularFileCleanupFailure } from "../filesystem/OwnedRegularFile.js";
+import { managedInspectionTargetFailure } from "../domain/managed/managedReaderFailure.js";
+import { analysisInputErrorFromIssues } from "../domain/inputIssueProjection.js";
+import type { z } from "zod";
+import {
+  hashManagedSource,
+  managedCleanupError,
+  readManagedSnapshot,
+  verifyManagedSourceIdentity,
+} from "./ManagedSnapshot.js";
+import { errorMessage } from "../kernel/errorMessage.js";
 
 /** Execution-free managed PE/CLI auxiliary provider. */
 export class ManagedStaticProvider implements AnalysisProvider {
@@ -75,6 +72,7 @@ export class ManagedStaticProvider implements AnalysisProvider {
 
 class ManagedStaticClient implements AnalysisClient {
   #snapshotBytes: Buffer | undefined;
+  readonly #resources = new ArtifactResourceScope();
 
   constructor(private readonly target: BinaryTarget) {}
 
@@ -93,43 +91,66 @@ class ManagedStaticClient implements AnalysisClient {
           "Operation is not implemented by the managed static provider.",
         ),
       );
+    // A non-PE target is outside this operation's formats, not a missing
+    // provider capability; the unimplemented-operation refusal above is.
     if (this.target.format !== "pe")
       return err(
-        new AnalysisCapabilityUnavailableError(
-          MANAGED_STATIC_PROVIDER.id,
+        unsupportedTarget(
           operation,
+          this.target.path,
+          this.target.format,
           `Managed static triage requires a PE target; observed ${this.target.format}.`,
         ),
       );
     try {
+      const input =
+        operation === "inspect_managed_members"
+          ? managedMembersInputSchema.safeParse(parameters)
+          : managedTargetInputSchema.safeParse(parameters);
+      if (!input.success)
+        return err(
+          analysisInputErrorFromIssues(
+            operation,
+            input.error.issues,
+            parameters,
+          ),
+        );
+      const snapshotOptions = {
+        expectedSha256: this.target.sha256,
+        signal: options?.signal,
+        resources: this.#resources,
+        ...(input.data.max_snapshot_bytes === undefined
+          ? {}
+          : { maxBytes: input.data.max_snapshot_bytes }),
+      };
       if (options?.signal?.aborted === true)
-        return err(new AnalysisCancelledError(operation));
+        return err(cancelledBy(operation, options.signal));
       const snapshot = this.#snapshotBytes;
       const observed =
         snapshot === undefined
           ? await readManagedSnapshot(
               this.target.path,
               operation,
-              options?.signal,
+              snapshotOptions,
             )
           : await hashManagedSource(
               this.target.path,
               operation,
-              options?.signal,
+              snapshotOptions,
             );
-      if (observed.sha256 !== this.target.sha256)
-        return err(
-          new EvidenceIntegrityError(
-            `Managed artifact digest changed after open: expected ${this.target.sha256}, observed ${observed.sha256} at ${this.target.path}`,
-          ),
-        );
+      const admitted = verifyManagedSourceIdentity(
+        this.target,
+        observed,
+        operation,
+      );
+      if (!admitted.ok) return admitted;
       const bytes = snapshot ?? observed.bytes;
       if (bytes === undefined)
-        throw new TypeError("Managed snapshot bytes are unavailable");
+        throw invariantViolation("Managed snapshot bytes are unavailable");
       this.#snapshotBytes = bytes;
       const result = inspectManagedOperation(
         operation,
-        parameters,
+        input.data,
         bytes,
         this.target,
       );
@@ -142,9 +163,17 @@ class ManagedStaticClient implements AnalysisClient {
         }),
       );
     } catch (cause: unknown) {
-      if (options?.signal?.aborted === true)
-        return err(new AnalysisCancelledError(operation));
+      if (isCleanupFailure(cause))
+        return err(this.#cleanupError(operation, cause));
       if (cause instanceof AnalysisError) return err(cause);
+      if (options?.signal?.aborted === true)
+        return err(cancelledBy(operation, options.signal));
+      const targetFailure = managedInspectionTargetFailure(
+        operation,
+        this.target.path,
+        cause,
+      );
+      if (targetFailure !== undefined) return err(targetFailure);
       return err(
         new ProviderAdapterError(MANAGED_STATIC_PROVIDER.id, operation, {
           cause,
@@ -153,74 +182,35 @@ class ManagedStaticClient implements AnalysisClient {
     }
   }
 
-  close(): Promise<Result<null, AnalysisError>> {
+  async close(): Promise<Result<null, AnalysisError>> {
     this.#snapshotBytes = undefined;
-    return Promise.resolve(ok(null));
-  }
-}
-
-interface ManagedSourceObservation {
-  readonly byteLength: number;
-  readonly sha256: string;
-  readonly bytes?: Buffer;
-}
-
-const readManagedSnapshot = async (
-  path: string,
-  operation: string,
-  signal?: AbortSignal,
-): Promise<ManagedSourceObservation> => {
-  const handle = await openRegularFile(path, { symlinks: "follow", signal });
-  try {
-    const metadata = await handle.stat();
-    if (metadata.size > MAX_MANAGED_SNAPSHOT_BYTES)
-      throw snapshotCapacityError(operation);
-    const bytes = await readBoundedFileBytes(
-      handle,
-      MAX_MANAGED_SNAPSHOT_BYTES,
-      signal,
-    );
-    if (bytes === undefined) throw snapshotCapacityError(operation);
-    signal?.throwIfAborted();
-    return {
-      byteLength: bytes.length,
-      sha256: createHash("sha256").update(bytes).digest("hex"),
-      bytes,
-    };
-  } finally {
-    await handle.close();
-  }
-};
-
-const hashManagedSource = async (
-  path: string,
-  operation: string,
-  signal?: AbortSignal,
-): Promise<ManagedSourceObservation> => {
-  const handle = await openRegularFile(path, { symlinks: "follow", signal });
-  try {
-    if ((await handle.stat()).size > MAX_MANAGED_SNAPSHOT_BYTES)
-      throw snapshotCapacityError(operation);
-    const digest = createHash("sha256");
-    let byteLength = 0;
-    const stream = handle.createReadStream({
-      autoClose: false,
-      ...(signal === undefined ? {} : { signal }),
-    });
-    for await (const chunk of stream) {
-      signal?.throwIfAborted();
-      if (!Buffer.isBuffer(chunk))
-        throw new TypeError("Managed source stream returned non-buffer data");
-      if (chunk.length > MAX_MANAGED_SNAPSHOT_BYTES - byteLength)
-        throw snapshotCapacityError(operation);
-      byteLength += chunk.length;
-      digest.update(chunk);
+    try {
+      await this.#resources.close();
+      return ok(null);
+    } catch (cause: unknown) {
+      return err(this.#cleanupError("close", cause));
     }
-    return { byteLength, sha256: digest.digest("hex") };
-  } finally {
-    await handle.close();
   }
-};
+
+  #cleanupError(operation: string, cause: unknown): ProviderCleanupError {
+    const failure = managedCleanupError(cause, this.target.path, operation);
+    if (failure instanceof ProviderCleanupError) return failure;
+    const cleanup =
+      cause instanceof ArtifactReaderFailure ? cause.cleanup : undefined;
+    return new ProviderCleanupError(
+      MANAGED_STATIC_PROVIDER.id,
+      cleanup?.resources ?? [this.target.path],
+      {
+        reason: cleanup?.reason ?? errorMessage(cause),
+      },
+      { cause, operation },
+    );
+  }
+}
+
+const isCleanupFailure = (cause: unknown): boolean =>
+  cause instanceof RegularFileCleanupFailure ||
+  (cause instanceof ArtifactReaderFailure && cause.cleanup !== undefined);
 
 const isManagedOperation = (
   operation: AnalysisOperation,
@@ -229,7 +219,7 @@ const isManagedOperation = (
 
 const inspectManagedOperation = (
   operation: ManagedToolName,
-  parameters: Readonly<Record<string, JsonValue>>,
+  parameters: Omit<z.output<typeof managedMembersInputSchema>, "detail">,
   bytes: Buffer,
   target: BinaryTarget,
 ):
@@ -237,19 +227,29 @@ const inspectManagedOperation = (
   | ManagedMemberInspection
   | ManagedNativeBoundaryInspection => {
   if (operation === "inspect_managed_members") {
-    const { type_names: typeNames } =
-      managedMembersInputSchema.parse(parameters);
-    return inspectManagedMembersBytes(
+    const { type_names: typeNames } = parameters;
+    return inspectManagedMembersBytes(bytes, target, {
+      ...(typeNames === undefined ? {} : { typeNames }),
+      ...(parameters.max_metadata_representation_bytes === undefined
+        ? {}
+        : {
+            maxRepresentationBytes:
+              parameters.max_metadata_representation_bytes,
+          }),
+    });
+  }
+  if (operation === "inspect_managed_artifact") {
+    return inspectManagedArtifactBytes(
       bytes,
       target,
-      typeNames === undefined ? {} : { typeNames },
+      parameters.max_metadata_representation_bytes,
     );
   }
-  managedTargetInputSchema.parse(parameters);
-  if (operation === "inspect_managed_artifact") {
-    return inspectManagedArtifactBytes(bytes, target);
-  }
-  return inspectManagedNativeBoundariesBytes(bytes, target);
+  return inspectManagedNativeBoundariesBytes(
+    bytes,
+    target,
+    parameters.max_metadata_representation_bytes,
+  );
 };
 
 const managedLocations = (
